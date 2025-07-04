@@ -9,6 +9,10 @@
 (define-constant ERR_NOT_LEASE_OWNER (err u107))
 (define-constant ERR_HOSPITAL_NOT_REGISTERED (err u108))
 (define-constant ERR_HOSPITAL_ALREADY_REGISTERED (err u109))
+(define-constant ERR_FEEDBACK_ALREADY_SUBMITTED (err u110))
+(define-constant ERR_INVALID_RATING (err u111))
+(define-constant ERR_CANNOT_RATE_SELF (err u112))
+(define-constant ERR_LEASE_NOT_COMPLETED (err u113))
 
 (define-map hospitals
     { hospital-id: principal }
@@ -238,5 +242,90 @@
                     (ok (> stacks-block-height end-block)))
             ERR_LEASE_NOT_FOUND
         )
+    )
+)
+
+
+(define-map feedback
+    { lease-id: uint, reviewer: principal }
+    {
+        rating: uint,
+        comment: (string-ascii 200),
+        created-at: uint
+    }
+)
+
+(define-map reputation-stats
+    { hospital-id: principal }
+    {
+        total-ratings: uint,
+        total-score: uint,
+        avg-rating: uint
+    }
+)
+
+(define-data-var total-feedback uint u0)
+
+
+(define-public (submit-feedback (lease-id uint) (rating uint) (comment (string-ascii 200)))
+    (let ((lease-data (map-get? leases { lease-id: lease-id })))
+        (asserts! (is-some lease-data) ERR_LEASE_NOT_FOUND)
+        (let ((lease (unwrap-panic lease-data)))
+            (asserts! (is-eq (get status lease) "completed") ERR_LEASE_NOT_COMPLETED)
+            (asserts! (or (is-eq tx-sender (get lessor lease)) (is-eq tx-sender (get lessee lease))) ERR_NOT_AUTHORIZED)
+            (asserts! (and (>= rating u1) (<= rating u5)) ERR_INVALID_RATING)
+            (asserts! (is-none (map-get? feedback { lease-id: lease-id, reviewer: tx-sender })) ERR_FEEDBACK_ALREADY_SUBMITTED)
+            (let ((rated-hospital (if (is-eq tx-sender (get lessor lease)) (get lessee lease) (get lessor lease))))
+                (asserts! (not (is-eq tx-sender rated-hospital)) ERR_CANNOT_RATE_SELF)
+                (map-set feedback
+                    { lease-id: lease-id, reviewer: tx-sender }
+                    {
+                        rating: rating,
+                        comment: comment,
+                        created-at: stacks-block-height
+                    }
+                )
+                (unwrap-panic (update-reputation-stats rated-hospital rating))
+                (var-set total-feedback (+ (var-get total-feedback) u1))
+                (ok true)
+            )
+        )
+    )
+)
+
+
+(define-public (update-reputation-stats (hospital-id principal) (new-rating uint))
+    (let ((current-stats (default-to { total-ratings: u0, total-score: u0, avg-rating: u0 } 
+                                     (map-get? reputation-stats { hospital-id: hospital-id }))))
+        (let ((new-total-ratings (+ (get total-ratings current-stats) u1))
+              (new-total-score (+ (get total-score current-stats) new-rating)))
+            (let ((new-avg-rating (/ new-total-score new-total-ratings)))
+                (map-set reputation-stats
+                    { hospital-id: hospital-id }
+                    {
+                        total-ratings: new-total-ratings,
+                        total-score: new-total-score,
+                        avg-rating: new-avg-rating
+                    }
+                )
+                (ok true)
+            )
+        )
+    )
+)
+
+;; Read-only functions
+(define-read-only (get-feedback (lease-id uint) (reviewer principal))
+    (map-get? feedback { lease-id: lease-id, reviewer: reviewer })
+)
+
+(define-read-only (get-reputation-stats (hospital-id principal))
+    (map-get? reputation-stats { hospital-id: hospital-id })
+)
+
+(define-read-only (get-reputation-score (hospital-id principal))
+    (match (map-get? reputation-stats { hospital-id: hospital-id })
+        stats (ok (get avg-rating stats))
+        (ok u0)
     )
 )
