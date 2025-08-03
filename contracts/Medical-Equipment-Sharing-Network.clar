@@ -329,3 +329,108 @@
         (ok u0)
     )
 )
+
+(define-map equipment-maintenance
+    { equipment-id: uint }
+    {
+        next-maintenance-block: uint,
+        maintenance-interval-blocks: uint,
+        last-maintenance-block: uint,
+        maintenance-required: bool,
+        certified-by: (optional principal)
+    }
+)
+
+(define-map maintenance-logs
+    { equipment-id: uint, log-id: uint }
+    {
+        performed-by: principal,
+        maintenance-type: (string-ascii 50),
+        description: (string-ascii 200),
+        performed-at: uint,
+        next-due: uint
+    }
+)
+
+(define-data-var next-maintenance-log-id uint u1)
+
+(define-constant ERR_MAINTENANCE_REQUIRED (err u114))
+(define-constant ERR_MAINTENANCE_NOT_DUE (err u115))
+(define-constant ERR_INVALID_MAINTENANCE_INTERVAL (err u116))
+
+(define-public (schedule-maintenance (equipment-id uint) (interval-blocks uint))
+    (let ((equipment-data (map-get? equipment { equipment-id: equipment-id })))
+        (asserts! (is-some equipment-data) ERR_EQUIPMENT_NOT_FOUND)
+        (asserts! (is-eq tx-sender (get owner (unwrap-panic equipment-data))) ERR_NOT_AUTHORIZED)
+        (asserts! (> interval-blocks u0) ERR_INVALID_MAINTENANCE_INTERVAL)
+        (map-set equipment-maintenance
+            { equipment-id: equipment-id }
+            {
+                next-maintenance-block: (+ stacks-block-height interval-blocks),
+                maintenance-interval-blocks: interval-blocks,
+                last-maintenance-block: stacks-block-height,
+                maintenance-required: false,
+                certified-by: (some tx-sender)
+            }
+        )
+        (ok true)
+    )
+)
+
+(define-public (log-maintenance (equipment-id uint) (maintenance-type (string-ascii 50)) (description (string-ascii 200)))
+    (let ((equipment-data (map-get? equipment { equipment-id: equipment-id }))
+          (maintenance-data (map-get? equipment-maintenance { equipment-id: equipment-id }))
+          (log-id (var-get next-maintenance-log-id)))
+        (asserts! (is-some equipment-data) ERR_EQUIPMENT_NOT_FOUND)
+        (asserts! (is-eq tx-sender (get owner (unwrap-panic equipment-data))) ERR_NOT_AUTHORIZED)
+        (asserts! (is-some maintenance-data) ERR_MAINTENANCE_NOT_DUE)
+        (let ((maintenance (unwrap-panic maintenance-data))
+              (new-next-due (+ stacks-block-height (get maintenance-interval-blocks maintenance))))
+            (map-set maintenance-logs
+                { equipment-id: equipment-id, log-id: log-id }
+                {
+                    performed-by: tx-sender,
+                    maintenance-type: maintenance-type,
+                    description: description,
+                    performed-at: stacks-block-height,
+                    next-due: new-next-due
+                }
+            )
+            (map-set equipment-maintenance
+                { equipment-id: equipment-id }
+                (merge maintenance {
+                    next-maintenance-block: new-next-due,
+                    last-maintenance-block: stacks-block-height,
+                    maintenance-required: false
+                })
+            )
+            (var-set next-maintenance-log-id (+ log-id u1))
+            (ok log-id)
+        )
+    )
+)
+
+(define-read-only (get-maintenance-status (equipment-id uint))
+    (match (map-get? equipment-maintenance { equipment-id: equipment-id })
+        maintenance (ok {
+            next-due: (get next-maintenance-block maintenance),
+            overdue: (> stacks-block-height (get next-maintenance-block maintenance)),
+            last-performed: (get last-maintenance-block maintenance),
+            certified-by: (get certified-by maintenance)
+        })
+        (err ERR_EQUIPMENT_NOT_FOUND)
+    )
+)
+
+(define-read-only (is-equipment-lease-ready (equipment-id uint))
+    (let ((equipment-data (map-get? equipment { equipment-id: equipment-id }))
+          (maintenance-data (map-get? equipment-maintenance { equipment-id: equipment-id })))
+        (match equipment-data
+            equip (if (get available equip)
+                    (match maintenance-data
+                        maintenance (ok (<= stacks-block-height (get next-maintenance-block maintenance)))
+                        (ok true))
+                    (ok false))
+            (err ERR_EQUIPMENT_NOT_FOUND))
+    )
+)
