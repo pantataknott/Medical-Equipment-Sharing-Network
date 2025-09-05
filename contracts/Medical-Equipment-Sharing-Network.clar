@@ -14,6 +14,12 @@
 (define-constant ERR_CANNOT_RATE_SELF (err u112))
 (define-constant ERR_LEASE_NOT_COMPLETED (err u113))
 
+(define-constant ERR_INSURANCE_NOT_FOUND (err u117))
+(define-constant ERR_INSURANCE_EXPIRED (err u118))
+(define-constant ERR_CLAIM_ALREADY_FILED (err u119))
+(define-constant ERR_CLAIM_NOT_FOUND (err u120))
+(define-constant ERR_INSUFFICIENT_INSURANCE_FUNDS (err u121))
+
 (define-map hospitals
     { hospital-id: principal }
     {
@@ -432,5 +438,96 @@
                         (ok true))
                     (ok false))
             (err ERR_EQUIPMENT_NOT_FOUND))
+    )
+)
+
+
+(define-map insurance-policies
+    { equipment-id: uint }
+    {
+        premium-rate: uint,
+        coverage-amount: uint,
+        pool-balance: uint,
+        active: bool,
+        created-at: uint
+    }
+)
+
+(define-map damage-claims
+    { claim-id: uint }
+    {
+        lease-id: uint,
+        equipment-id: uint,
+        claimant: principal,
+        damage-description: (string-ascii 200),
+        claim-amount: uint,
+        status: (string-ascii 20),
+        filed-at: uint,
+        resolved-at: (optional uint)
+    }
+)
+
+(define-data-var next-claim-id uint u1)
+(define-data-var total-insurance-pool uint u0)
+
+(define-public (create-insurance-policy (equipment-id uint) (premium-rate uint) (coverage-amount uint))
+    (let ((equipment-data (map-get? equipment { equipment-id: equipment-id })))
+        (asserts! (is-some equipment-data) ERR_EQUIPMENT_NOT_FOUND)
+        (asserts! (is-eq tx-sender (get owner (unwrap-panic equipment-data))) ERR_NOT_AUTHORIZED)
+        (map-set insurance-policies
+            { equipment-id: equipment-id }
+            {
+                premium-rate: premium-rate,
+                coverage-amount: coverage-amount,
+                pool-balance: u0,
+                active: true,
+                created-at: stacks-block-height
+            }
+        )
+        (ok equipment-id)
+    )
+)
+
+(define-public (pay-insurance-premium (equipment-id uint))
+    (let ((policy-data (map-get? insurance-policies { equipment-id: equipment-id })))
+        (asserts! (is-some policy-data) ERR_INSURANCE_NOT_FOUND)
+        (let ((policy (unwrap-panic policy-data))
+              (premium (get premium-rate policy)))
+            (try! (stx-transfer? premium tx-sender (as-contract tx-sender)))
+            (map-set insurance-policies
+                { equipment-id: equipment-id }
+                (merge policy { pool-balance: (+ (get pool-balance policy) premium) })
+            )
+            (var-set total-insurance-pool (+ (var-get total-insurance-pool) premium))
+            (ok true)
+        )
+    )
+)
+
+(define-public (file-damage-claim (lease-id uint) (damage-description (string-ascii 200)) (claim-amount uint))
+    (let ((lease-data (map-get? leases { lease-id: lease-id }))
+          (claim-id (var-get next-claim-id)))
+        (asserts! (is-some lease-data) ERR_LEASE_NOT_FOUND)
+        (let ((lease (unwrap-panic lease-data))
+              (policy-data (map-get? insurance-policies { equipment-id: (get equipment-id lease) })))
+            (asserts! (or (is-eq tx-sender (get lessor lease)) (is-eq tx-sender (get lessee lease))) ERR_NOT_AUTHORIZED)
+            (asserts! (is-some policy-data) ERR_INSURANCE_NOT_FOUND)
+            (asserts! (get active (unwrap-panic policy-data)) ERR_INSURANCE_EXPIRED)
+            (map-set damage-claims
+                { claim-id: claim-id }
+                {
+                    lease-id: lease-id,
+                    equipment-id: (get equipment-id lease),
+                    claimant: tx-sender,
+                    damage-description: damage-description,
+                    claim-amount: claim-amount,
+                    status: "pending",
+                    filed-at: stacks-block-height,
+                    resolved-at: none
+                }
+            )
+            (var-set next-claim-id (+ claim-id u1))
+            (ok claim-id)
+        )
     )
 )
