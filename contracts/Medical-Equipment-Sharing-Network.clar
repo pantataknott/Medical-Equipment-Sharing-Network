@@ -20,6 +20,12 @@
 (define-constant ERR_CLAIM_NOT_FOUND (err u120))
 (define-constant ERR_INSUFFICIENT_INSURANCE_FUNDS (err u121))
 
+(define-constant ERR_RESERVATION_NOT_FOUND (err u122))
+(define-constant ERR_EQUIPMENT_RESERVED (err u123))
+(define-constant ERR_INVALID_RESERVATION_DATE (err u124))
+(define-constant ERR_RESERVATION_EXPIRED (err u125))
+(define-constant ERR_NOT_RESERVATION_HOLDER (err u126))
+
 (define-map hospitals
     { hospital-id: principal }
     {
@@ -529,5 +535,85 @@
             (var-set next-claim-id (+ claim-id u1))
             (ok claim-id)
         )
+    )
+)
+
+
+(define-map reservations
+    { reservation-id: uint }
+    {
+        equipment-id: uint,
+        hospital: principal,
+        start-block: uint,
+        duration-days: uint,
+        deposit-amount: uint,
+        status: (string-ascii 20),
+        created-at: uint
+    }
+)
+
+(define-map equipment-reservation-status
+    { equipment-id: uint }
+    { reserved-until: uint, active-reservation-id: (optional uint) }
+)
+
+(define-data-var next-reservation-id uint u1)
+(define-data-var reservation-deposit-rate uint u100)
+
+(define-public (create-reservation (equipment-id uint) (start-block uint) (duration-days uint))
+    (let ((equipment-data (map-get? equipment { equipment-id: equipment-id }))
+          (reservation-id (var-get next-reservation-id))
+          (deposit-amount (var-get reservation-deposit-rate)))
+        (asserts! (is-some equipment-data) ERR_EQUIPMENT_NOT_FOUND)
+        (asserts! (get available (unwrap-panic equipment-data)) ERR_EQUIPMENT_NOT_AVAILABLE)
+        (asserts! (> duration-days u0) ERR_INVALID_LEASE_DURATION)
+        (asserts! (>= start-block stacks-block-height) ERR_INVALID_RESERVATION_DATE)
+        (try! (stx-transfer? deposit-amount tx-sender (as-contract tx-sender)))
+        (map-set reservations
+            { reservation-id: reservation-id }
+            {
+                equipment-id: equipment-id,
+                hospital: tx-sender,
+                start-block: start-block,
+                duration-days: duration-days,
+                deposit-amount: deposit-amount,
+                status: "active",
+                created-at: stacks-block-height
+            }
+        )
+        (map-set equipment-reservation-status
+            { equipment-id: equipment-id }
+            { reserved-until: (+ start-block (* duration-days u144)), active-reservation-id: (some reservation-id) }
+        )
+        (var-set next-reservation-id (+ reservation-id u1))
+        (ok reservation-id)
+    )
+)
+
+(define-public (cancel-reservation (reservation-id uint))
+    (let ((reservation-data (map-get? reservations { reservation-id: reservation-id })))
+        (asserts! (is-some reservation-data) ERR_RESERVATION_NOT_FOUND)
+        (let ((reservation (unwrap-panic reservation-data)))
+            (asserts! (is-eq tx-sender (get hospital reservation)) ERR_NOT_RESERVATION_HOLDER)
+            (asserts! (is-eq (get status reservation) "active") ERR_RESERVATION_EXPIRED)
+            (try! (as-contract (stx-transfer? (get deposit-amount reservation) tx-sender (get hospital reservation))))
+            (map-set reservations
+                { reservation-id: reservation-id }
+                (merge reservation { status: "cancelled" })
+            )
+            (map-delete equipment-reservation-status { equipment-id: (get equipment-id reservation) })
+            (ok true)
+        )
+    )
+)
+
+(define-read-only (get-reservation (reservation-id uint))
+    (map-get? reservations { reservation-id: reservation-id })
+)
+
+(define-read-only (is-equipment-reserved (equipment-id uint))
+    (match (map-get? equipment-reservation-status { equipment-id: equipment-id })
+        status (ok (< stacks-block-height (get reserved-until status)))
+        (ok false)
     )
 )
