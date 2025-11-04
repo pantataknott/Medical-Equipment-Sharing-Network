@@ -26,6 +26,11 @@
 (define-constant ERR_RESERVATION_EXPIRED (err u125))
 (define-constant ERR_NOT_RESERVATION_HOLDER (err u126))
 
+(define-constant ERR_SALE_NOT_FOUND (err u127))
+(define-constant ERR_EQUIPMENT_ON_SALE (err u128))
+(define-constant ERR_CANNOT_BUY_OWN_EQUIPMENT (err u129))
+(define-constant ERR_SALE_NOT_ACTIVE (err u130))
+
 (define-map hospitals
     { hospital-id: principal }
     {
@@ -615,5 +620,81 @@
     (match (map-get? equipment-reservation-status { equipment-id: equipment-id })
         status (ok (< stacks-block-height (get reserved-until status)))
         (ok false)
+    )
+)
+
+(define-map sale-listings
+    { sale-id: uint }
+    {
+        equipment-id: uint,
+        seller: principal,
+        price: uint,
+        status: (string-ascii 20),
+        listed-at: uint
+    }
+)
+
+(define-map equipment-sale-status
+    { equipment-id: uint }
+    { on-sale: bool, active-sale-id: (optional uint) }
+)
+
+(define-data-var next-sale-id uint u1)
+(define-data-var total-sales uint u0)
+
+(define-public (create-sale-listing (equipment-id uint) (price uint))
+    (let ((equipment-data (map-get? equipment { equipment-id: equipment-id }))
+          (sale-id (var-get next-sale-id)))
+        (asserts! (is-some equipment-data) ERR_EQUIPMENT_NOT_FOUND)
+        (asserts! (is-eq tx-sender (get owner (unwrap-panic equipment-data))) ERR_NOT_AUTHORIZED)
+        (asserts! (get available (unwrap-panic equipment-data)) ERR_EQUIPMENT_NOT_AVAILABLE)
+        (map-set sale-listings
+            { sale-id: sale-id }
+            { equipment-id: equipment-id, seller: tx-sender, price: price, status: "active", listed-at: stacks-block-height }
+        )
+        (map-set equipment-sale-status { equipment-id: equipment-id } { on-sale: true, active-sale-id: (some sale-id) })
+        (var-set next-sale-id (+ sale-id u1))
+        (ok sale-id)
+    )
+)
+
+(define-public (purchase-equipment (sale-id uint))
+    (let ((sale-data (map-get? sale-listings { sale-id: sale-id })))
+        (asserts! (is-some sale-data) ERR_SALE_NOT_FOUND)
+        (let ((sale (unwrap-panic sale-data))
+              (equipment-data (map-get? equipment { equipment-id: (get equipment-id sale) })))
+            (asserts! (is-eq (get status sale) "active") ERR_SALE_NOT_ACTIVE)
+            (asserts! (not (is-eq tx-sender (get seller sale))) ERR_CANNOT_BUY_OWN_EQUIPMENT)
+            (try! (stx-transfer? (get price sale) tx-sender (get seller sale)))
+            (map-set equipment { equipment-id: (get equipment-id sale) } (merge (unwrap-panic equipment-data) { owner: tx-sender }))
+            (map-set sale-listings { sale-id: sale-id } (merge sale { status: "completed" }))
+            (map-delete equipment-sale-status { equipment-id: (get equipment-id sale) })
+            (var-set total-sales (+ (var-get total-sales) u1))
+            (ok true)
+        )
+    )
+)
+
+(define-public (cancel-sale-listing (sale-id uint))
+    (let ((sale-data (map-get? sale-listings { sale-id: sale-id })))
+        (asserts! (is-some sale-data) ERR_SALE_NOT_FOUND)
+        (let ((sale (unwrap-panic sale-data)))
+            (asserts! (is-eq tx-sender (get seller sale)) ERR_NOT_AUTHORIZED)
+            (asserts! (is-eq (get status sale) "active") ERR_SALE_NOT_ACTIVE)
+            (map-set sale-listings { sale-id: sale-id } (merge sale { status: "cancelled" }))
+            (map-delete equipment-sale-status { equipment-id: (get equipment-id sale) })
+            (ok true)
+        )
+    )
+)
+
+(define-read-only (get-sale-listing (sale-id uint))
+    (map-get? sale-listings { sale-id: sale-id })
+)
+
+(define-read-only (is-equipment-on-sale (equipment-id uint))
+    (match (map-get? equipment-sale-status { equipment-id: equipment-id })
+        status (get on-sale status)
+        false
     )
 )
